@@ -14,8 +14,8 @@ import {
 const agents = [
   {
     id: 'contextual-rag',
-    name: 'Contextual RAG Agent',
-    description: 'Intelligent document analysis with advanced retrieval-augmented generation',
+    name: 'Mental Health Well Being Agent',
+    description: 'AI-powered mental health assessment and support planning',
     icon: Bot,
     color: 'from-purple-500 to-pink-500',
   },

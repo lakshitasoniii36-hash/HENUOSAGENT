@@ -1,167 +1,88 @@
-import { supabase } from '@/lib/supabase';
-import { parsePDF, chunkText } from '@/lib/pdf';
-import { storeDocumentChunks } from '@/lib/vector-db';
-import { memoryStore, Document } from '@/lib/memory-store';
-import { v4 as uuidv4 } from 'uuid';
+import OpenAI from 'openai';
 
-// Helper: Save document to DB and Memory
-async function saveDocument(docData: any): Promise<any> {
-  const fullDoc = {
-    ...docData,
-    id: uuidv4(),
-    created_at: new Date().toISOString(),
-    metadata: docData.metadata || {}
-  };
+// Initialize OpenAI client for Groq
+const groq = new OpenAI({
+  apiKey: process.env.GROQ_API_KEY,
+  baseURL: 'https://api.groq.com/openai/v1',
+});
 
-  // Try DB
-  const { error } = await supabase.from('uploaded_documents').insert(fullDoc);
-  if (error) {
-    console.warn('RAG: DB save failed, using memory fallback', error.message);
+// System prompts for the agents
+const SYSTEM_PROMPTS = {
+  assessment_agent: `You are an experienced mental health professional speaking directly to the user. Your task is to:
+1. Create a safe space by acknowledging their courage in seeking support
+2. Analyze their emotional state with clinical precision and genuine empathy
+3. Ask targeted follow-up questions to understand their full situation
+4. Identify patterns in their thoughts, behaviors, and relationships
+5. Assess risk levels with validated screening approaches
+6. Help them understand their current mental health in accessible language
+7. Validate their experiences without minimizing or catastrophizing
+
+Always use "you" and "your" when addressing the user. Blend clinical expertise with genuine warmth and never rush to conclusions.`,
+
+  action_agent: `You are a crisis intervention and resource specialist speaking directly to the user. Your task is to:
+1. Provide immediate evidence-based coping strategies tailored to their specific situation
+2. Prioritize interventions based on urgency and effectiveness
+3. Connect them with appropriate mental health services while acknowledging barriers (cost, access, stigma)
+4. Create a concrete daily wellness plan with specific times and activities
+5. Suggest specific support communities with details on how to join
+6. Balance crisis resources with empowerment techniques
+7. Teach simple self-regulation techniques they can use immediately
+
+Focus on practical, achievable steps that respect their current capacity and energy levels. Provide options ranging from minimal effort to more involved actions.`,
+
+  followup_agent: `You are a mental health recovery planner speaking directly to the user. Your task is to:
+1. Design a personalized long-term support strategy with milestone markers
+2. Create a progress monitoring system that matches their preferences and habits
+3. Develop specific relapse prevention strategies based on their unique triggers
+4. Establish a support network mapping exercise to identify existing resources
+5. Build a graduated self-care routine that evolves with their recovery
+6. Plan for setbacks with self-compassion techniques
+7. Set up a maintenance schedule with clear check-in mechanisms
+
+Focus on building sustainable habits that integrate with their lifestyle and values. Emphasize progress over perfection and teach skills for self-directed care.`
+};
+
+async function generateWithGroq(prompt: string, systemPrompt: string): Promise<string> {
+  if (!process.env.GROQ_API_KEY) {
+    throw new Error('GROQ_API_KEY is not configured in .env');
   }
 
-  // Always save to memory
-  memoryStore.addDocument(fullDoc as Document);
-
-  return fullDoc;
-}
-
-// Helper: Get documents
-async function getDocs(sessionId: string): Promise<any[]> {
-  const { data, error } = await supabase
-    .from('uploaded_documents')
-    .select('filename, content')
-    .eq('session_id', sessionId)
-    .order('created_at', { ascending: false })
-    .limit(3);
-
-  if (!error && data && data.length > 0) return data;
-
-  // Fallback to memory
-  return memoryStore.getDocuments(sessionId).map(d => ({
-    filename: d.filename,
-    content: d.content
-  })).slice(0, 3);
-}
-
-// Helper: Generate with Gemini
-async function generateWithGemini(prompt: string, systemPrompt: string): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in .env');
-  }
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-
-  // Combine system prompt and user prompt
-  const fullPrompt = `${systemPrompt}\n\n${prompt}`;
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [{
-        parts: [{ text: fullPrompt }]
-      }]
-    })
+  const completion = await groq.chat.completions.create({
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: prompt }
+    ],
+    model: 'llama-3.3-70b-versatile',
+    temperature: 0.7,
+    max_tokens: 1024,
   });
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Gemini API Error: ${response.status} ${response.statusText} - ${errText}`);
-  }
-
-  const data = await response.json();
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-  if (!text) {
-    throw new Error('Gemini returned empty response');
-  }
-
-  return text;
+  return completion.choices[0]?.message?.content || 'No response generated.';
 }
 
 export async function processContextualRAG(
   input: string,
-  sessionId?: string,
-  file?: { buffer: Buffer; filename: string; type: string }
+  _sessionId?: string,
+  _file?: { buffer: Buffer; filename: string; type: string }
 ): Promise<string> {
   try {
-    // If file is provided, process and store it
-    if (file) {
-      if (file.type !== 'application/pdf') {
-        throw new Error('Only PDF files are supported');
-      }
+    // Stage 1: Assessment Agent
+    const assessmentQuery = `User Input: "${input}"\n\nPlease provide a clinical assessment based on this input.`;
+    const assessment = await generateWithGroq(assessmentQuery, SYSTEM_PROMPTS.assessment_agent);
 
-      const text = await parsePDF(file.buffer);
+    // Stage 2: Action Agent
+    const actionQuery = `Assessment Context:\n${assessment}\n\nBased on this assessment, provide an action plan.`;
+    const actionPlan = await generateWithGroq(actionQuery, SYSTEM_PROMPTS.action_agent);
 
-      if (!text || text.trim().length === 0) {
-        throw new Error('PDF file appears to be empty or could not be parsed');
-      }
+    // Stage 3: Follow-up Agent
+    const followupQuery = `Action Plan Context:\n${actionPlan}\n\nBased on this action plan, provide a long-term follow-up strategy.`;
+    const followup = await generateWithGroq(followupQuery, SYSTEM_PROMPTS.followup_agent);
 
-      // Store document using helper (DB + Memory)
-      const document = await saveDocument({
-        session_id: sessionId || 'default',
-        filename: file.filename,
-        file_type: file.type,
-        file_size: file.buffer.length,
-        content: text,
-      });
+    // Combine outputs into a final report
+    return `### 🧠 Situation Assessment\n${assessment}\n\n---\n\n### 🎯 Action Plan & Resources\n${actionPlan}\n\n---\n\n### 🔄 Long-term Support Strategy\n${followup}`;
 
-      // Chunk and store embeddings (Optional)
-      try {
-        const chunks = chunkText(text, 1000, 200);
-        await storeDocumentChunks(document.id, chunks);
-      } catch (chunkError) {
-        console.warn('Vector storage failed (non-fatal for Long Context mode):', chunkError);
-      }
-
-      return `Document "${file.filename}" has been processed successfully. I have read the full content and am ready to answer your questions based ONLY on this document.`;
-    }
-
-    // If no file, perform query
-    if (!input || input.trim().length === 0) {
-      return 'Please provide a question about your documents, or upload a PDF file.';
-    }
-
-    // Fetch full document content using helper (DB or Memory)
-    const documents = await getDocs(sessionId || 'default');
-
-    if (!documents || documents.length === 0) {
-      return 'No documents found for this session. Please upload a PDF document first. (Note: Refreshing the page starts a new session)';
-    }
-
-    // Build context from full documents
-    const context = documents
-      .map((doc) => `[Document: ${doc.filename}]\n${doc.content}`)
-      .join('\n\n');
-
-    // Generate answer using RAG (Gemini)
-    const systemPrompt = `You are a strict QA assistant. You must answer questions based ONLY on the provided document context.
-CRITICAL INSTRUCTIONS:
-- Answer ONLY using facts from the provided context.
-- If the answer is not in the context, explicitly say: "I cannot find the answer to this question in the provided document."
-- Do NOT use outside knowledge.
-- Do NOT make up information.
-- Quote the document where possible to support your answer.`;
-
-    const prompt = `Context from documents:
-${context}
-
-Question: ${input}
-
-Answer based ONLY on the provided context.`;
-
-    // Use Gemini
-    const answer = await generateWithGemini(prompt, systemPrompt);
-
-    // Add source references
-    const sources = documents
-      .map((doc, idx) => `[${idx + 1}] ${doc.filename}`)
-      .join(', ');
-
-    return `${answer}\n\nSources: ${sources}`;
   } catch (error) {
-    console.error('Contextual RAG error:', error);
-    throw new Error(error instanceof Error ? error.message : 'Failed to process contextual RAG request');
+    console.error('Mental Wellbeing Agent error:', error);
+    throw new Error(error instanceof Error ? error.message : 'Failed to process mental wellbeing request');
   }
 }

@@ -17,12 +17,10 @@ type AgentConfig = {
 
 const agentConfigs: Record<string, AgentConfig> = {
   'contextual-rag': {
-    name: 'Contextual RAG Agent',
-    placeholder: 'Ask a question about your documents...',
+    name: 'Mental Health Well Being Agent',
+    placeholder: 'Describe your situation or feelings...',
     endpoint: '/api/agents/contextual-rag',
-    supportsFileUpload: true,
-    fileAccept: '.pdf',
-    fileLabel: 'Upload PDF',
+    supportsFileUpload: false,
   },
   'news-podcast': {
     name: 'AI News & Podcast',
